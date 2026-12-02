@@ -55,3 +55,5 @@ Thumbs.db
 
 # YOLO 학습 결과 및 모델
 /runs/
+.venv_new/
+.venv_local/
