@@ -228,9 +228,8 @@ with left:
         spread_samples = True
         fov = 60.0
         use_limit = True
-        # 임시 프로젝트 기준: 1:12 경사에 해당하는 약 4.76도
-        limit = 4.76
-        st.caption(f"자동 분석 설정 적용 · 프로젝트 경사 기준 {limit:.2f}° (임시)")
+        limit = 7.0
+        st.caption(f"자동 분석 설정 적용 · 프로젝트 경사 기준 {limit:.2f}°")
 
         if st.button(
             "사진 분석 실행",
