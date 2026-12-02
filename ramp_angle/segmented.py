@@ -84,9 +84,29 @@ def estimate_segmented_angle(
     # return _angle_between(ramp_normal, ground_normal), ramp_points, ground_points
     ground_mask, ground_core = nearby_ground[0]
     ramp_core &= ~ground_mask
-    ramp_normal, ramp_offset, ramp_points = _fit_mask(
-        depth, ramp_core, focal, "경사로"
-    )
+    try:
+        ramp_normal, ramp_offset, ramp_points = _fit_mask(
+            depth, ramp_core, focal, "경사로"
+        )
+    except AngleUnavailable as error:
+        if image is None or bbox is None:
+            raise
+
+        clipped_box = np.clip(bbox, 0, [width, height, width, height])
+        failure_reasons = []
+        result = _estimate_across_edge(
+            image, depth, clipped_box, (), focal,
+            surface_masks=(ramp_core, ground_core),
+            spread_samples=spread_samples,
+            failure_reasons=failure_reasons,
+        )
+        if result is not None:
+            return result
+
+        reason = " / ".join(dict.fromkeys(failure_reasons))
+        if not reason:
+            reason = "입구 경계 후보를 찾지 못했습니다."
+        raise AngleUnavailable(f"{error} 입구 주변 재시도 · {reason}") from error    
     ground_normal, ground_offset, ground_points = _fit_mask(
         depth, ground_core, focal, "기준 바닥"
     )
