@@ -80,6 +80,8 @@ python detection/predict.py --model runs/detect/ramp_final/weights/best.pt --sou
 
 - [1주차 개발 기록](docs/week01.md)
 - [2주차 개발 기록](docs/week02.md)
+- [3주차 개발 기록](docs/week03.md)
+- [4주차 개발 기록](docs/week04.md)
 
 ## 6. 향후 개발 계획
 
