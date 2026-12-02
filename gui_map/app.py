@@ -1,5 +1,5 @@
 import sys
-from html import escape
+import math
 from pathlib import Path
 
 import streamlit as st
@@ -18,8 +18,33 @@ def cached_model(path, modified_time):
     return load_model(path)
 
 
-VERDICT_COLORS = {"V": "#16a34a", "X": "#dc2626", "?": "#808080"}
-VERDICT_LABELS = {"V": "통행 가능 후보", "X": "통행 조건 미충족", "?": "판단 보류"}
+def extract_gps(source):
+    try:
+        gps = source.getexif().get_ifd(34853)
+        def coordinate(value, ref, allowed):
+            if isinstance(ref, bytes):
+                ref = ref.decode("ascii")
+            if ref not in allowed or len(value) != 3:
+                raise ValueError("Invalid GPS")
+            d, m, sec = map(float, value)
+            if not (d >= 0 and 0 <= m < 60 and 0 <= sec < 60):
+                raise ValueError("Invalid GPS")
+            return (d + m / 60 + sec / 3600) * (-1 if ref in ("S", "W") else 1)
+        lat = coordinate(gps[2], gps[1], ("N", "S"))
+        lon = coordinate(gps[4], gps[3], ("E", "W"))
+        if math.isfinite(lat) and math.isfinite(lon) and abs(lat) <= 90 and abs(lon) <= 180:
+            return lat, lon
+    except (KeyError, TypeError, ValueError, ZeroDivisionError, AttributeError, OSError, OverflowError):
+        pass
+    return None
+
+
+def reset_photo():
+    clear_analysis()
+    st.session_state.photo_location = None
+    st.session_state.location_source = None
+    st.session_state.gps_checked = False
+    st.session_state.map_revision = st.session_state.get("map_revision", 0) + 1
 
 
 def clear_analysis():
@@ -117,11 +142,9 @@ html, body {
 # 3. Session State 초기화
 # --------------------------------------------------
 
-if "latitude" not in st.session_state:
-    st.session_state.latitude = 36.659727
-
-if "longitude" not in st.session_state:
-    st.session_state.longitude = 126.896189
+for key, default in {"photo_location": None, "location_source": None, "gps_checked": False, "map_revision": 0, "upload_revision": 0}.items():
+    if key not in st.session_state:
+        st.session_state[key] = default
 
 if "analysis_result" not in st.session_state:
     st.session_state.analysis_result = None
@@ -147,7 +170,7 @@ with header_left:
 
     st.markdown(
         '<div class="subtitle">'
-        '사진과 위치를 선택하고 접근성 정보를 확인해 보세요.'
+        '사진을 업로드하고 접근성 정보를 확인해 보세요.'
         '</div>',
         unsafe_allow_html=True
     )
@@ -155,7 +178,8 @@ with header_left:
 with header_right:
 
     if st.button("처음부터"):
-        clear_analysis()
+        reset_photo()
+        st.session_state.upload_revision += 1
         st.rerun()
 
 
@@ -177,7 +201,8 @@ with left:
             "분석할 사진을 업로드하세요.",
             type=["jpg", "jpeg", "png"],
             label_visibility="collapsed",
-            on_change=clear_analysis,
+            on_change=reset_photo,
+            key=f"photo_{st.session_state.upload_revision}",
         )
         image = None
         if uploaded_file is None:
@@ -185,54 +210,27 @@ with left:
         else:
             try:
                 with Image.open(uploaded_file) as source:
+                    if not st.session_state.gps_checked:
+                        st.session_state.photo_location = extract_gps(source)
+                        st.session_state.location_source = "GPS" if st.session_state.photo_location is not None else None
+                        st.session_state.gps_checked = True
                     image = ImageOps.exif_transpose(source).convert("RGB")
             except (OSError, UnidentifiedImageError, Image.DecompressionBombError):
                 st.error("사진을 열 수 없습니다. 다른 사진을 업로드해 주세요.")
             if image is not None:
                 st.image(image, caption=uploaded_file.name, width="stretch")
 
-        with st.expander("분석 설정"):
-            weights = st.text_input(
-                "YOLO 모델 경로",
-                placeholder="best.pt",
-                on_change=clear_analysis,
-            )
-            ground_weights = st.text_input(
-                "기준 바닥 모델 경로 (선택)",
-                placeholder="runs/segment/ramp_seg/weights/best.pt",
-                on_change=clear_analysis,
-            ).strip()
-            ramp_segment_weights = st.text_input(
-                "경사로 분할 모델 경로 (선택)",
-                placeholder="runs/segment/ramp_mask/weights/best.pt",
-                on_change=clear_analysis,
-            ).strip()
-            ramp_confidence = None
-            spread_samples = False
-            if ramp_segment_weights:
-                st.caption("경사로를 탐지한 뒤 원본 사진에서 경사면 마스크를 찾습니다. 탐지 박스와 맞는 마스크가 없으면 박스 주변을 다시 검사합니다.")
-                ramp_confidence = st.number_input(
-                    "경사면 분할 신뢰도 기준 (%)", min_value=1, max_value=100,
-                    value=20, on_change=clear_analysis,
-                ) / 100
-                spread_samples = st.checkbox("표본 범위 확장", on_change=clear_analysis)
-                if not ground_weights:
-                    st.warning("경사로 분할과 각도 추정을 위해 기준 바닥 모델 경로도 입력해 주세요.")
-            elif ground_weights:
-                st.caption("첫 번째 모델에서 경사로, 기준 바닥 모델에서 바닥과 계단·장애물을 가져옵니다.")
-            fov = st.number_input(
-                "카메라 가로 화각 (°)", min_value=1.0, max_value=179.0,
-                value=60.0, on_change=clear_analysis,
-            )
-            st.caption("기본 화각 60°는 추정을 위한 가정입니다.")
-            use_limit = st.checkbox("프로젝트 경사 기준 사용", on_change=clear_analysis)
-            limit = None
-            if use_limit:
-                limit = st.number_input(
-                    "프로젝트 경사 기준 (°)", min_value=0.0, max_value=90.0,
-                    value=None, placeholder="정한 기준을 입력하세요",
-                    on_change=clear_analysis,
-                )
+        # 자동 분석 설정 (기존 팀원 테스트 설정)
+        weights = "runs/detect/ramp_final/weights/best.pt"
+        ground_weights = "runs/segment/ramp_seg/weights/best.pt"
+        ramp_segment_weights = "runs/segment/ramp_combined_e100/weights/best.pt"
+        ramp_confidence = 0.20
+        spread_samples = True
+        fov = 60.0
+        use_limit = True
+        # 임시 프로젝트 기준: 1:12 경사에 해당하는 약 4.76도
+        limit = 4.76
+        st.caption(f"자동 분석 설정 적용 · 프로젝트 경사 기준 {limit:.2f}° (임시)")
 
         if st.button(
             "사진 분석 실행",
@@ -268,26 +266,47 @@ with left:
         if result is not None:
             st.divider()
             st.markdown("### 분석 결과")
-            verdict = result.get("verdict", "?")
-            if verdict not in VERDICT_COLORS:
-                verdict = "?"
-            st.markdown(
-                f'<div style="font-size:32px;font-weight:700;color:{VERDICT_COLORS[verdict]}">'
-                f'{verdict} · {VERDICT_LABELS[verdict]}</div>',
-                unsafe_allow_html=True,
+
+            status = result["status"]
+            reason = result["reason"]
+            ramps = result["ramps"]
+
+            if (
+                status == "확인 필요"
+                and reason == "일부 또는 전체 경사로의 각도를 추정할 수 없습니다."
+                and ramps
+                and all(
+                    ramp["angle"] is not None
+                    or ramp.get("reference_angle") is not None
+                    for ramp in ramps
+                )
+            ):
+                st.write("**경사각 추정 완료**")
+            else:
+                st.write(f"**{status}** · {reason}")
+
+            st.image(
+                result["preview"],
+                caption="YOLO 탐지 및 자동 표본",
+                width="stretch",
             )
-            st.write(f"**{result['status']}** · {result['reason']}")
-            st.caption("사진 기반 프로젝트 판단이며 실제 통행 안전을 보장하지 않습니다.")
-            for warning in result.get("warnings", []):
-                st.warning(warning)
-            st.image(result["preview"], caption="YOLO 탐지 및 자동 표본", width="stretch")
-            if any(ramp["angle"] is not None for ramp in result["ramps"]):
+            if any(
+                ramp["angle"] is not None
+                or ramp.get("reference_angle") is not None
+                for ramp in ramps
+            ):
                 st.caption("하늘색 점은 경사로, 주황색 점은 기준 바닥에 사용한 표본입니다.")
-            for index, ramp in enumerate(result["ramps"], start=1):
-                if ramp["angle"] is None:
+
+            for index, ramp in enumerate(ramps, start=1):
+                angle = ramp["angle"]
+                if angle is None:
+                    angle = ramp.get("reference_angle")
+
+                if angle is None:
                     st.warning(f"경사로 {index} 추정 불가 · {ramp['reason']}")
                 else:
-                    st.write(f"경사로 {index} 추정 경사각 · {ramp['angle']:.2f}°")
+                    st.write(f"경사로 {index} 추정 경사각 · {angle:.2f}°")
+
             if result["detections"]:
                 st.caption("탐지 객체 · " + ", ".join(
                     f"{obj['class_name']} ({obj['confidence']:.0%})"
@@ -297,80 +316,57 @@ with left:
 with right:
     with st.container(border=True):
         st.markdown("### 촬영 위치")
-        st.caption("지도에서 위치를 고르고 분석 결과를 표시하세요.")
-        location = (st.session_state.latitude, st.session_state.longitude)
-        m = folium.Map(location=location, zoom_start=16)
-        if location not in st.session_state.map_results:
+        location = st.session_state.photo_location
+        if image is None:
+            st.caption("사진을 업로드하면 GPS 정보를 확인합니다.")
+        elif st.session_state.location_source == "GPS":
+            st.success("사진의 GPS 정보를 자동으로 추출했습니다. 실제 경사로 위치인지 확인해 주세요.")
+        elif location is None:
+            st.warning("GPS 정보가 없습니다. 지도에서 촬영 위치를 선택해 주세요.")
+        else:
+            st.caption("지도에서 선택한 촬영 위치입니다.")
+        m = folium.Map(location=location or (36.659727, 126.896189), zoom_start=16)
+        if location is not None and location not in st.session_state.map_results:
             folium.Marker(
                 location=location, tooltip="선택한 촬영 위치",
                 icon=folium.Icon(color="blue", icon="info-sign"),
             ).add_to(m)
-        st.caption("🟢 V: 통행 가능 후보 · 🔴 X: 기준 미충족 · ⚪ ?: 판단 보류")
+        colors = {
+            "경사 기준 이내": "green",
+            "경사 기준 초과": "orange",
+            "장애물 확인 필요": "red",
+            "확인 필요": "gray",
+        }
         for coords, saved in st.session_state.map_results.items():
-            verdict = saved.get("verdict", "?")
-            if verdict not in VERDICT_COLORS:
-                verdict = "?"
-            color = VERDICT_COLORS[verdict]
-            marker_html = (
-                f'<div style="width:36px;height:36px;border-radius:50%;'
-                f'background:{color};color:white;border:2px solid white;'
-                'box-shadow:0 1px 5px #555;display:flex;align-items:center;'
-                'justify-content:center;font-size:24px;font-weight:bold;">'
-                f'{verdict}</div>'
-            )
-            popup_lines = [
-                f"{verdict} · {VERDICT_LABELS[verdict]}",
-                saved["status"],
-                saved.get("reason", "판단 사유 미저장"),
-                *saved["angles"],
-                "실제 통행 조건은 현장에서 확인해 주세요.",
-            ]
             folium.Marker(
                 location=coords,
-                tooltip=f"{verdict} · {VERDICT_LABELS[verdict]}",
-                popup=folium.Popup("<br>".join(escape(line) for line in popup_lines), max_width=320),
-                icon=folium.DivIcon(html=marker_html, icon_size=(36, 36), icon_anchor=(18, 18)),
+                tooltip=saved["status"],
+                popup=" · ".join([saved["status"], *saved["angles"]]),
+                icon=folium.Icon(color=colors.get(saved["status"], "gray"), icon="info-sign"),
             ).add_to(m)
 
         map_data = st_folium(
-            m, height=450, use_container_width=True, key="map",
+            m, height=450, use_container_width=True,
+            key=f"map_{st.session_state.map_revision}",
             returned_objects=["last_clicked"],
         )
-        if map_data and map_data.get("last_clicked"):
+        if image is not None and map_data and map_data.get("last_clicked"):
             click = map_data["last_clicked"]
             coords = (click["lat"], click["lng"])
-            if coords != st.session_state.get("last_map_click"):
-                st.session_state.last_map_click = coords
-                st.session_state.latitude, st.session_state.longitude = coords
-                st.session_state.pop("latitude_input", None)
-                st.session_state.pop("longitude_input", None)
+            if coords != location:
+                st.session_state.photo_location = coords
+                st.session_state.location_source = "manual"
+                st.session_state.map_revision += 1
                 st.rerun()
 
-        col1, col2 = st.columns(2)
-        with col1:
-            latitude = st.number_input(
-                "위도", min_value=-90.0, max_value=90.0,
-                value=location[0], format="%.6f", key="latitude_input",
-            )
-        with col2:
-            longitude = st.number_input(
-                "경도", min_value=-180.0, max_value=180.0,
-                value=location[1], format="%.6f", key="longitude_input",
-            )
-        if st.button("위치 적용", width="stretch"):
-            st.session_state.latitude = latitude
-            st.session_state.longitude = longitude
-            st.rerun()
-
-        st.caption(f"선택한 위치 · {location[0]:.6f}, {location[1]:.6f}")
-        if st.button("지도에 분석 결과 표시", disabled=result is None, width="stretch"):
+        if location is not None:
+            st.caption(f"촬영 위치 · {location[0]:.6f}, {location[1]:.6f}")
+        if st.button("지도에 분석 결과 표시", disabled=result is None or location is None or image is None, width="stretch"):
             st.session_state.map_results[location] = {
-                "verdict": result.get("verdict", "?"),
-                "reason": result["reason"],
                 "status": result["status"],
                 "angles": [
                     f"경사로 {index} {ramp['angle']:.2f}°" if ramp["angle"] is not None
-                    else f"경사로 {index} 추정 불가"
+                    else (f"경사로 {index} 참고 경사각 {ramp['reference_angle']:.2f}°" if ramp.get("reference_angle") is not None else f"경사로 {index} 추정 불가")
                     for index, ramp in enumerate(result["ramps"], start=1)
                 ],
             }
